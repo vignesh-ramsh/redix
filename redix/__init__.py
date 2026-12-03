@@ -155,6 +155,12 @@ class RedixProvider:
             "pool_wait_timeouts_total": self._wait_timeouts_before_reopen + (pool.wait_timeouts if pool is not None else 0),
         }
 
+    @property
+    def is_open(self) -> bool:
+        """Whether `open()` has been called (and `close()` has not): the client exists. Says nothing about whether the
+        server answers; a call can still fail with a connection error."""
+        return self._client is not None
+
     def _client_or_raise(self) -> redis.Redis:
         if self._client is None:
             raise RuntimeError(
@@ -167,8 +173,12 @@ class RedixProvider:
     async def get(self, key: str) -> Any:
         return await self._client_or_raise().get(key)
 
-    async def set(self, key: str, value: Any, ex: int | None = None) -> None:
-        await self._client_or_raise().set(key, value, ex=ex)
+    async def set(self, key: str, value: Any, ex: int | None = None, nx: bool = False) -> bool:
+        """Store `value` under `key`, for `ex` seconds if given. With `nx=True` it is stored only if the key does not
+        exist yet, and the answer says whether it was: this is one atomic step on the server, so of several callers
+        racing for the same key exactly one gets True (the "first to claim it" primitive). Without `nx` it always
+        stores and returns True."""
+        return bool(await self._client_or_raise().set(key, value, ex=ex, nx=nx))
 
     async def delete(self, key: str) -> None:
         await self._client_or_raise().delete(key)
