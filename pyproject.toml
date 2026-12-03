@@ -1,7 +1,7 @@
 [project]
 name = "redix"
 version = "0.1.0"
-description = "ARC provider plugin: Redis/Valkey — cache, locks, pub/sub, rate limiting"
+description = "ARC provider plugin: Valkey (or Redis) — cache, locks, pub/sub, rate limiting"
 requires-python = ">=3.12"
 dependencies = [
     "redis>=5.0",

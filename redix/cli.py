@@ -153,18 +153,17 @@ def connect() -> None:
     # is actually on PATH rather than assuming a specific one is installed;
     # an environment that only installed Valkey's own packaging commonly has
     # `valkey-cli` and not `redis-cli` at all.
-    if shutil.which("redis-cli") is not None:
-        cli_bin = "redis-cli"
-    elif shutil.which("valkey-cli") is not None:
+    if shutil.which("valkey-cli") is not None:
         cli_bin = "valkey-cli"
+    elif shutil.which("redis-cli") is not None:
+        cli_bin = "redis-cli"
     else:
         cli_bin = None
     if cli_bin is None:
         err_console.print(
-            "Neither `redis-cli` nor `valkey-cli` was found on PATH. Install "
-            "one (e.g. `apt-get install redis-tools`, or Valkey's own CLI "
-            "package) and try again — either works against a Redis or a "
-            "Valkey server."
+            "Neither `valkey-cli` nor `redis-cli` was found on PATH. Install Valkey "
+            "(plugins/redix/deploy/install-valkey.sh puts `valkey-cli` in /usr/local/bin) "
+            "or `redis-tools` and try again — either works against a Valkey or a Redis server."
         )
         raise typer.Exit(code=1)
 

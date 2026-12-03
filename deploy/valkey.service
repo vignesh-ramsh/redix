@@ -1,0 +1,34 @@
+[Unit]
+Description=Valkey (ARC's Redix backend)
+Documentation=https://valkey.io/docs/
+After=network.target
+
+[Service]
+Type=notify
+User=valkey
+Group=valkey
+ExecStart=/usr/local/bin/valkey-server /etc/valkey/valkey.conf
+Restart=always
+RestartSec=2
+TimeoutStopSec=30
+LimitNOFILE=65535
+
+# The data folder is the only place it may write; nothing else on the machine is reachable.
+StateDirectory=valkey
+StateDirectoryMode=0750
+UMask=0077
+ReadWritePaths=/var/lib/valkey
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+RestrictRealtime=true
+
+[Install]
+WantedBy=multi-user.target
