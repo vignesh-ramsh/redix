@@ -14,7 +14,24 @@ the same). Valkey is the default because it is BSD-licensed and maintained under
 Always run the latest patch of your line. Valkey publishes its security fixes as patch releases, and ARC's rate
 limiter runs Lua inside the server. Support dates: <https://valkey.io/topics/releases/>.
 
-## Install (Ubuntu 22.04 / 24.04, x86_64 or arm64)
+## Install on macOS (Homebrew)
+
+```bash
+plugins/redix/deploy/install-valkey.sh                  # a Mac with no Redis; run as yourself, not with sudo
+plugins/redix/deploy/install-valkey.sh --replace-redis  # stop and unlink Homebrew's redis first
+```
+
+The script runs `brew install valkey`, writes ARC's settings (the ones listed below, minus the Linux-only service
+lines) to `$(brew --prefix)/etc/valkey-arc.conf`, adds one `include` of it at the end of brew's `valkey.conf`, and
+runs `brew services restart valkey`. That is a LaunchAgent, so Valkey starts when you log in. Data and logs are
+under `$(brew --prefix)/var`. `--version` is ignored: Homebrew installs its current formula, so check it is still
+9.x with `valkey-server --version`.
+
+Homebrew will not link `redis` and `valkey` together (both install `redis-*` commands), hence `--replace-redis`.
+Everything else on this page (`redix_url`, the password, what to expect) is the same as on Linux. To set a
+password, edit `$(brew --prefix)/etc/valkey.conf` (`requirepass ...`), then `brew services restart valkey`.
+
+## Install on Linux (Ubuntu 22.04 / 24.04, x86_64 or arm64)
 
 ```bash
 sudo plugins/redix/deploy/install-valkey.sh                  # a machine with no Redis
@@ -56,7 +73,7 @@ password needs the server to have the same one:
 
 ```bash
 # /etc/valkey/valkey.conf          requirepass <the password>
-# then:                            sudo systemctl restart valkey
+# then:                            sudo systemctl restart valkey      (macOS: brew services restart valkey)
 arc settings set redix_url 'redis://:<the password>@localhost:6379/0' --secret
 ```
 
@@ -65,8 +82,9 @@ none.
 
 ## Going back to Redis
 
-`sudo systemctl disable --now valkey && sudo systemctl enable --now redis-server`. The Redis package is left
-installed by `--replace-redis`. Nothing in ARC's Redis data needs copying: it holds caches, counters and one-time
+Linux: `sudo systemctl disable --now valkey && sudo systemctl enable --now redis-server`. macOS:
+`brew services stop valkey && brew unlink valkey && brew link redis && brew services start redis`. The Redis package
+is left installed by `--replace-redis`. Nothing in ARC's Redis data needs copying: it holds caches, counters and one-time
 link records, which refill by themselves.
 
 ## Things you will see
