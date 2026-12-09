@@ -1,5 +1,7 @@
 [plugin]
 name = "redix"
+title = "Redix"
+description = "Valkey cache, locks and counters."
 version = "0.1.0"
 capability = "redix"
 requires = []
