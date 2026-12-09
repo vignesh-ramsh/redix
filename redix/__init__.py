@@ -326,10 +326,9 @@ class RedixProvider:
         try:
             pong = bool(await self._client_or_raise().ping())
         except Exception as exc:
-            return {"ok": False, "error": str(exc), "summary": "Redis does not answer.", "checks": [{"label": "Redis", "status": "down", "detail": str(exc)}]}
+            return {"ok": False, "error": str(exc), "checks": [{"label": "Redis", "status": "down", "detail": str(exc)}]}
         return {
             "ok": pong,
-            "summary": "Cache, locks and rate limits.",
             "checks": [{"label": "Redis", "status": "ok" if pong else "down", "detail": "Answers PING" if pong else "PING failed"}],
         }
 
