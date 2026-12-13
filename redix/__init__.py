@@ -612,6 +612,7 @@ def register(kernel: Any) -> None:
         doc="The address of the Valkey (or Redis) server, written like `redis://host:6379/0`, with `:password@` "
         "after `redis://` if it needs one. It is used for the cache, locks, the request limit and sessions. "
         "Kept as a secret because it can contain a password.",
+        applies="restart",
     )
     kernel.settings.declare(
         SOCKET_TIMEOUT_MS_KEY,
@@ -620,6 +621,7 @@ def register(kernel: Any) -> None:
         doc="How long, in milliseconds, ARC waits for Redis to answer or to accept a connection before giving up "
         "with an error, so a Redis that has silently stopped answering cannot freeze requests. 0 turns the "
         "limit off, and a stuck call can then hang for minutes.",
+        applies="restart",
     )
     kernel.settings.declare(
         MAX_CONNECTIONS_KEY,
@@ -631,6 +633,7 @@ def register(kernel: Any) -> None:
         "then counts in memory, and the session cache falls back to the database); "
         "`arc_redix_pool_wait_timeouts_total` on /metrics counts this. Keep the number of processes times this "
         "below the server's own `maxclients` (10000 by default).",
+        applies="restart",
     )
     kernel.settings.declare(
         POOL_WAIT_MS_KEY,
@@ -638,6 +641,7 @@ def register(kernel: Any) -> None:
         default=DEFAULT_POOL_WAIT_MS,
         doc="How long, in milliseconds, a call waits for a free Redis connection when all `redix_max_connections` "
         "are in use, before it fails. 0 means fail at once.",
+        applies="restart",
     )
 
     url = kernel.settings.get(URL_KEY, reveal=True)
