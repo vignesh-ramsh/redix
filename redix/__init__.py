@@ -609,6 +609,7 @@ def register(kernel: Any) -> None:
     kernel.settings.declare(
         URL_KEY,
         secret=True,
+        type=str,
         doc="The address of the Valkey (or Redis) server, written like `redis://host:6379/0`, with `:password@` "
         "after `redis://` if it needs one. It is used for the cache, locks, the request limit and sessions. "
         "Kept as a secret because it can contain a password.",
