@@ -42,6 +42,7 @@ from typing import Any, TypeVar
 import redis.asyncio as redis
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import LockError, RedisError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
 T = TypeVar("T")
 
@@ -61,6 +62,13 @@ DEFAULT_MAX_CONNECTIONS = 512
 #: Redis error (callers already degrade on that: the rate limiter to its in-process counter, the
 #: session cache to the database). 0 = fail at once.
 DEFAULT_POOL_WAIT_MS = 1_000
+#: How long one call waits for the server. Redis answers in well under a millisecond on the same machine; this is the
+#: time a request loses when the server is frozen, so it is short. A distant server may need more.
+DEFAULT_SOCKET_TIMEOUT_MS = 500
+#: While the server is not answering, how often one background check asks whether it is back.
+PROBE_INTERVAL_SECONDS = 1.0
+#: The limit of that check when `redix_socket_timeout_ms` is 0 (off): a check must never hang.
+_PROBE_TIMEOUT_WHEN_OFF_SECONDS = 0.5
 
 _logger = logging.getLogger("redix")
 
@@ -71,6 +79,8 @@ class _CountingPool(redis.BlockingConnectionPool):
     connection failure (a server that is down fails with a different error, no timeout behind it)."""
 
     wait_timeouts = 0
+    #: set on the error of a wait that ran out: this process is busy, which says nothing about the server
+    WAIT_RAN_OUT = "_redix_pool_wait_ran_out"
 
     async def get_connection(self, *args: Any, **kwargs: Any) -> Any:
         try:
@@ -78,14 +88,97 @@ class _CountingPool(redis.BlockingConnectionPool):
         except RedisConnectionError as exc:
             if isinstance(exc.__cause__, asyncio.TimeoutError):
                 self.wait_timeouts += 1
+                setattr(exc, self.WAIT_RAN_OUT, True)
             raise
+
+
+class RedixUnavailable(RedisConnectionError):
+    """Raised at once, without asking the server, while it is known not to be answering. It is a redis
+    ConnectionError, so a caller that falls back on one needs nothing new. Where nothing falls back, gateway
+    answers 503 with Retry-After."""
+
+    http_status = 503
+    retry_after = 2
+    http_detail = "The service is temporarily unavailable. Please try again in a moment."
+
+
+class _Breaker:
+    """Remembers that the server stopped answering, so that each call does not have to find out again by waiting.
+
+    A call that fails because of the connection leads to one check on a new connection (shared by all calls failing at
+    that moment). If the check is answered nothing changes: it was one slow reply, or a pooled connection that had
+    died. If not, calls fail at once with RedixUnavailable and one background task repeats the check every second
+    until the server answers. A healthy server is never polled. Each process decides for itself."""
+
+    def __init__(self, probe: Callable[[], Awaitable[None]]) -> None:
+        self._probe = probe
+        self._checking: asyncio.Task | None = None
+        self._watching: asyncio.Task | None = None
+        self.down_since: float | None = None
+        self.trips = 0
+
+    @property
+    def is_down(self) -> bool:
+        return self.down_since is not None
+
+    async def call(self, op: Callable[[], Awaitable[T]]) -> T:
+        if self.is_down:
+            raise RedixUnavailable("Redis is not answering; this call was not sent")
+        try:
+            return await op()
+        except (RedisConnectionError, RedisTimeoutError, OSError, asyncio.TimeoutError) as exc:
+            if not getattr(exc, _CountingPool.WAIT_RAN_OUT, False):
+                await self._check(exc)
+            raise
+
+    async def _check(self, exc: BaseException) -> None:
+        if self.is_down:
+            return
+        if self._checking is None or self._checking.done():
+            self._checking = asyncio.create_task(self._trip_unless_answered(f"{type(exc).__name__}: {exc}"))
+        # shield: a caller that gives up must not cancel the check the others are waiting for
+        await asyncio.shield(self._checking)
+
+    async def _answers(self) -> bool:
+        try:
+            await self._probe()
+        except Exception:  # noqa: BLE001 - whatever the reason, it cannot be used now
+            return False
+        return True
+
+    async def _trip_unless_answered(self, reason: str) -> None:
+        if await self._answers():
+            return
+        self.down_since = time.monotonic()
+        self.trips += 1
+        _logger.error(
+            "Redis is not answering (%s): working without it, and checking every %gs until it is back",
+            reason, PROBE_INTERVAL_SECONDS,
+        )
+        self._watching = asyncio.create_task(self._watch())
+
+    async def _watch(self) -> None:
+        while True:
+            await asyncio.sleep(PROBE_INTERVAL_SECONDS)
+            if await self._answers():
+                _logger.warning("Redis answers again after %.1fs: using it", time.monotonic() - (self.down_since or 0))
+                self.down_since = None
+                return
+
+    async def close(self) -> None:
+        for task in (self._checking, self._watching):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, RuntimeError):
+                    await task
+        self._checking = self._watching = self.down_since = None
 
 
 class RedixProvider:
     def __init__(
         self,
         url: str,
-        socket_timeout_ms: int = 5_000,
+        socket_timeout_ms: int = DEFAULT_SOCKET_TIMEOUT_MS,
         max_connections: int = DEFAULT_MAX_CONNECTIONS,
         pool_wait_ms: int = DEFAULT_POOL_WAIT_MS,
     ) -> None:
@@ -116,6 +209,7 @@ class RedixProvider:
         # raised yet because it's still blocked.
         self.socket_timeout_ms = socket_timeout_ms
         self._client: redis.Redis | None = None
+        self._breaker = _Breaker(self._probe)
         # Registered once in open(), below — see rate_limit()'s own
         # docstring for why (EVALSHA instead of sending the full Lua
         # source on every call, on the hottest path in the system).
@@ -134,7 +228,19 @@ class RedixProvider:
             self._client = redis.Redis(connection_pool=self._pool)
             self._rate_limit_script = self._client.register_script(self._RATE_LIMIT_LUA)
 
+    async def _probe(self) -> None:
+        """PING on a connection of its own (the pooled ones may be stuck), within one time limit for all of it:
+        connecting, signing in and the answer. Raises if there is none."""
+        limit = self.socket_timeout_ms / 1000 if self.socket_timeout_ms > 0 else _PROBE_TIMEOUT_WHEN_OFF_SECONDS
+        client = redis.Redis.from_url(self.url, socket_timeout=limit, socket_connect_timeout=limit)
+        try:
+            await asyncio.wait_for(client.ping(), timeout=limit)
+        finally:
+            with contextlib.suppress(Exception):
+                await client.aclose()
+
     async def close(self) -> None:
+        await self._breaker.close()
         if self._client is not None:
             self._wait_timeouts_before_reopen += self._pool.wait_timeouts if self._pool is not None else 0
             # the pool was built here, not by the client, so the client will not close it on its own
@@ -146,12 +252,15 @@ class RedixProvider:
     def metrics(self) -> dict[str, int]:
         """arc.metrics.collect()'s hook: this process's pool, for /metrics. `pool_wait_timeouts_total`
         above zero means calls ran out of patience waiting for a connection - raise
-        redix_max_connections (or look for a call that holds one for long)."""
+        redix_max_connections (or look for a call that holds one for long). `unavailable` is 1 while this process works
+        without the server because it does not answer; `unavailable_total` counts how often that began."""
         pool = self._pool
         in_use = len(getattr(pool, "_in_use_connections", ())) if pool is not None else 0
         return {
             "pool_max_connections": self.max_connections,
             "pool_connections_in_use": in_use,
+            "unavailable": int(self._breaker.is_down),
+            "unavailable_total": self._breaker.trips,
             "pool_wait_timeouts_total": self._wait_timeouts_before_reopen + (pool.wait_timeouts if pool is not None else 0),
         }
 
@@ -171,16 +280,20 @@ class RedixProvider:
 
     # ---- cache -------------------------------------------------------- #
     async def get(self, key: str) -> Any:
-        return await self._client_or_raise().get(key)
+        client = self._client_or_raise()
+        return await self._breaker.call(lambda: client.get(key))
 
     async def set(self, key: str, value: Any, ex: int | None = None, nx: bool = False) -> bool:
         """Store `value` under `key`, for `ex` seconds if given. With `nx=True` it is stored only if the key does not
         exist yet, and the answer says whether it was: this is one atomic step on the server, so of several callers
         racing for the same key exactly one gets True (the "first to claim it" primitive). Without `nx` it always
         stores and returns True."""
-        return bool(await self._client_or_raise().set(key, value, ex=ex, nx=nx))
+        client = self._client_or_raise()
+        return bool(await self._breaker.call(lambda: client.set(key, value, ex=ex, nx=nx)))
 
     async def delete(self, key: str) -> None:
+        """Remove `key`. Always sent, even while the server is taken to be down: callers clear a cached session or
+        role with this and rely on it either happening or raising, so it must not be skipped on a guess."""
         await self._client_or_raise().delete(key)
 
     # ---- distributed lock ---------------------------------------------- #
@@ -238,11 +351,13 @@ class RedixProvider:
             timeout=timeout,
             renew_interval=renew_interval,
             blocking_timeout=blocking_timeout if blocking_timeout is not None else timeout,
+            guard=self._breaker.call,
         )
 
     # ---- pub/sub -------------------------------------------------------- #
     async def publish(self, channel: str, message: Any) -> None:
-        await self._client_or_raise().publish(channel, message)
+        client = self._client_or_raise()
+        await self._breaker.call(lambda: client.publish(channel, message))
 
     async def subscribe(self, channel: str):
         """Returns a pubsub object already subscribed to `channel`:
@@ -251,7 +366,7 @@ class RedixProvider:
         UNsubscribed pubsub and silently ignored `channel` — every caller
         had to subscribe again themselves, or got nothing.)"""
         ps = self._client_or_raise().pubsub()
-        await ps.subscribe(channel)
+        await self._breaker.call(lambda: ps.subscribe(channel))
         return ps
 
     # ---- pattern-based bulk delete ---------------------------------------- #
@@ -318,7 +433,10 @@ class RedixProvider:
         gets the EVAL fallback for free without reimplementing it."""
         client = self._client_or_raise()
         counter_key = f"ratelimit:{key}"
-        current = await self._rate_limit_script(keys=[counter_key], args=[window_seconds], client=client)
+        script = self._rate_limit_script
+        current = await self._breaker.call(
+            lambda: script(keys=[counter_key], args=[window_seconds], client=client)
+        )
         return int(current) <= limit
 
     async def health(self) -> dict:
@@ -392,10 +510,12 @@ class _RenewingLock:
         timeout: float,
         renew_interval: float | None,
         blocking_timeout: float | None = None,
+        guard: Callable[..., Awaitable[Any]] | None = None,
     ) -> None:
         self._name = name
         self._timeout = timeout
         self._blocking_timeout = blocking_timeout
+        self._guard = guard
         # A third of the TTL by default — the same margin Redlock's own
         # writeup uses: enough headroom that one slow/dropped renewal
         # doesn't cost the lock outright, without renewing so often it
@@ -514,7 +634,9 @@ class _RenewingLock:
         # every other caller waiting on this exact name. See
         # RedixProvider.lock()'s own docstring for why "forever" was
         # never a bound anyone actually chose on purpose.
-        attempt_sent = await self._acquire()
+        # Refused at once while the server is known not to answer. Only taking the lock goes through the guard:
+        # renewing and releasing one that is held must always really be tried.
+        attempt_sent = await (self._guard(self._acquire) if self._guard else self._acquire())
         if attempt_sent is None:
             raise LockError(
                 f"could not acquire redix lock {self._name!r} within "
@@ -618,10 +740,10 @@ def register(kernel: Any) -> None:
     kernel.settings.declare(
         SOCKET_TIMEOUT_MS_KEY,
         type=int,
-        default=5_000,
-        doc="How long, in milliseconds, ARC waits for Redis to answer or to accept a connection before giving up "
-        "with an error, so a Redis that has silently stopped answering cannot freeze requests. 0 turns the "
-        "limit off, and a stuck call can then hang for minutes.",
+        default=DEFAULT_SOCKET_TIMEOUT_MS,
+        doc="How long, in milliseconds, ARC waits for Redis to answer or to accept a connection. When it does not, "
+        "ARC checks once more, then works without Redis and asks every second whether it is back. Raise this if "
+        "Redis is on a distant or slow network. 0 turns the limit off, and a stuck call can then hang for minutes.",
         applies="restart",
     )
     kernel.settings.declare(
