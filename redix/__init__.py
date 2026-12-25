@@ -39,6 +39,7 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Any, TypeVar
 
+import arc
 import redis.asyncio as redis
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import LockError, RedisError
@@ -773,6 +774,7 @@ def register(kernel: Any) -> None:
             f"'{URL_KEY}' is not set. Run: arc settings set {URL_KEY} redis://host:6379/0 "
             f"--secret (works for a Redis or a Valkey server — same redis:// URL either way)"
         )
+    arc.guard.allow("redix", [url])
 
     socket_timeout_ms = kernel.settings.get(SOCKET_TIMEOUT_MS_KEY)
     max_connections = kernel.settings.get(MAX_CONNECTIONS_KEY)
